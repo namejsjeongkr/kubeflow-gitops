@@ -1,0 +1,132 @@
+name: Pipeline Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'pipelines/**'
+
+env:
+  PYTHON_VERSION: '3.11'
+  KUBEFLOW_API_URL: ${{ secrets.KUBEFLOW_API_URL }}
+
+jobs:
+  validate:
+    name: Validate & Preview Changes
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install kfp==2.5.0 pyyaml requests
+
+      - name: Detect changed pipelines
+        id: detect-changes
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+
+          CHANGED_FILES=$(git diff --name-only $BASE_SHA $HEAD_SHA | grep '^pipelines/.*_pipeline\.py$' || true)
+
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "No pipeline files changed"
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+          else
+            echo "Changed pipeline files:"
+            echo "$CHANGED_FILES"
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Compile pipelines
+        if: steps.detect-changes.outputs.has_changes == 'true'
+        run: |
+          python scripts/compile_pipeline.py .
+
+          echo "## Pipeline Compilation Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ -f compiled/manifest.json ]; then
+            echo "| Pipeline | Hash |" >> $GITHUB_STEP_SUMMARY
+            echo "|----------|------|" >> $GITHUB_STEP_SUMMARY
+            cat compiled/manifest.json | jq -r 'to_entries[] | "| \(.key) | `\(.value.hash)` |"' >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Upload compiled artifacts
+        if: steps.detect-changes.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-pipelines-pr-${{ github.event.pull_request.number }}
+          path: compiled/
+          retention-days: 7
+
+      - name: Preview changes (dry-run)
+        if: steps.detect-changes.outputs.has_changes == 'true'
+        id: preview
+        env:
+          SERVICE_ACCOUNT_TOKEN: ${{ secrets.KUBEFLOW_PREVIEW_TOKEN }}
+        run: |
+          export SERVICE_ACCOUNT_TOKEN_FILE=$(mktemp)
+          echo "$SERVICE_ACCOUNT_TOKEN" > $SERVICE_ACCOUNT_TOKEN_FILE
+
+          python scripts/sync_pipelines.py compiled/manifest.json --dry-run > preview_output.txt 2>&1 || true
+
+          rm -f $SERVICE_ACCOUNT_TOKEN_FILE
+
+      - name: Comment on PR
+        if: steps.detect-changes.outputs.has_changes == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let comment = '## 🔍 Pipeline Validation Results\n\n';
+            comment += '> **Dry-run mode**: No changes will be applied to Kubeflow.\n';
+            comment += '> Merge this PR to deploy the changes.\n\n';
+
+            // Compilation results
+            comment += '### 📦 Compilation\n\n';
+            if (fs.existsSync('compiled/manifest.json')) {
+              const manifest = JSON.parse(fs.readFileSync('compiled/manifest.json', 'utf8'));
+              comment += '| Pipeline | SHA256 Hash |\n';
+              comment += '|----------|-------------|\n';
+
+              for (const [name, data] of Object.entries(manifest)) {
+                comment += `| **${name}** | \`${data.hash.substring(0, 16)}...\` |\n`;
+              }
+
+              comment += '\n✅ All pipelines compiled successfully\n\n';
+            } else {
+              comment += '⚠️ No manifest file generated\n\n';
+            }
+
+            // Synchronization preview
+            comment += '### 📋 Deployment Preview\n\n';
+            if (fs.existsSync('preview_output.txt')) {
+              const preview = fs.readFileSync('preview_output.txt', 'utf8');
+              comment += '```\n' + preview + '\n```\n\n';
+            } else {
+              comment += '_Preview not available (KUBEFLOW_PREVIEW_TOKEN not configured)_\n\n';
+            }
+
+            comment += '---\n';
+            comment += '### 💡 Next Steps\n';
+            comment += '- ✅ Review the compilation results above\n';
+            comment += '- ✅ Check the deployment preview\n';
+            comment += '- ✅ Merge this PR to automatically deploy to Kubeflow\n';
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });

@@ -1,0 +1,136 @@
+name: Pipeline Integration Tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'pipelines/**'
+      - 'scripts/**'
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  test:
+    name: Integration Tests with Mock Server
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install kfp==2.5.0 pyyaml requests flask pytest
+
+      - name: Start Mock Kubeflow server
+        run: |
+          python scripts/mock_kubeflow_server.py &
+          MOCK_PID=$!
+          echo "MOCK_PID=$MOCK_PID" >> $GITHUB_ENV
+
+          # Wait for server to start
+          for i in {1..10}; do
+            if curl -s http://localhost:8080/health > /dev/null 2>&1; then
+              echo "✓ Mock server started"
+              break
+            fi
+            echo "Waiting for mock server... ($i/10)"
+            sleep 2
+          done
+
+      - name: Run integration tests
+        env:
+          KUBEFLOW_API_URL: http://localhost:8080
+          SERVICE_ACCOUNT_TOKEN: mock-token-for-testing
+        run: |
+          chmod +x scripts/test_local.sh
+          ./scripts/test_local.sh
+
+      - name: Test compilation
+        run: |
+          python scripts/compile_pipeline.py .
+
+          if [ ! -f compiled/manifest.json ]; then
+            echo "❌ Compilation failed: manifest.json not found"
+            exit 1
+          fi
+
+          echo "✅ Compilation test passed"
+
+      - name: Test dry-run mode
+        env:
+          KUBEFLOW_API_URL: http://localhost:8080
+          SERVICE_ACCOUNT_TOKEN: mock-token-for-testing
+        run: |
+          export SERVICE_ACCOUNT_TOKEN_FILE=$(mktemp)
+          echo "$SERVICE_ACCOUNT_TOKEN" > $SERVICE_ACCOUNT_TOKEN_FILE
+
+          python scripts/sync_pipelines.py compiled/manifest.json --dry-run
+
+          rm -f $SERVICE_ACCOUNT_TOKEN_FILE
+
+          echo "✅ Dry-run test passed"
+
+      - name: Test actual synchronization
+        env:
+          KUBEFLOW_API_URL: http://localhost:8080
+          SERVICE_ACCOUNT_TOKEN: mock-token-for-testing
+        run: |
+          export SERVICE_ACCOUNT_TOKEN_FILE=$(mktemp)
+          echo "$SERVICE_ACCOUNT_TOKEN" > $SERVICE_ACCOUNT_TOKEN_FILE
+
+          python scripts/sync_pipelines.py compiled/manifest.json
+
+          rm -f $SERVICE_ACCOUNT_TOKEN_FILE
+
+          echo "✅ Synchronization test passed"
+
+      - name: Verify mock server state
+        run: |
+          RESPONSE=$(curl -s http://localhost:8080/debug)
+          echo "Mock server state:"
+          echo "$RESPONSE" | python -m json.tool
+
+          # Check if pipelines were created
+          PIPELINE_COUNT=$(echo "$RESPONSE" | jq '.pipelines | length')
+          if [ "$PIPELINE_COUNT" -eq 0 ]; then
+            echo "❌ No pipelines found in mock server"
+            exit 1
+          fi
+
+          echo "✅ Found $PIPELINE_COUNT pipeline(s) in mock server"
+
+      - name: Stop Mock server
+        if: always()
+        run: |
+          if [ ! -z "$MOCK_PID" ]; then
+            kill $MOCK_PID || true
+          fi
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ github.run_id }}
+          path: |
+            compiled/
+            *.log
+          retention-days: 7
+
+      - name: Notify on failure
+        if: failure()
+        uses: jdcargile/ms-teams-notification@v1.4
+        with:
+          github-token: ${{ github.token }}
+          ms-teams-webhook-uri: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          notification-summary: "❌ Pipeline integration tests failed"
+          notification-color: dc3545
+          timezone: Asia/Seoul

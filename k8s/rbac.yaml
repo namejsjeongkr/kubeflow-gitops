@@ -1,0 +1,79 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipeline-sync
+  namespace: kubeflow
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pipeline-sync-token
+  namespace: kubeflow
+  annotations:
+    kubernetes.io/service-account.name: pipeline-sync
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-sync-role
+  namespace: kubeflow
+rules:
+  # Kubeflow Pipelines API access
+  - apiGroups: ["pipelines.kubeflow.org"]
+    resources: ["pipelines", "pipelineversions"]
+    verbs: ["get", "list", "create", "update", "patch"]
+
+  # Workflow management (Argo Workflows)
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["get", "list", "create"]
+
+  # Service account and secret access
+  - apiGroups: [""]
+    resources: ["secrets", "serviceaccounts"]
+    verbs: ["get", "list"]
+
+  # ConfigMap access for pipeline configs
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-sync-binding
+  namespace: kubeflow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-sync-role
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-sync
+    namespace: kubeflow
+---
+# ClusterRole for cross-namespace pipeline management (optional)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pipeline-sync-cluster-role
+rules:
+  # Read access to namespaces
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pipeline-sync-cluster-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pipeline-sync-cluster-role
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-sync
+    namespace: kubeflow
